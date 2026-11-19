@@ -2411,50 +2411,66 @@ async function saveSchoolSettings(){
 
 /* ---------------- Printing ---------------- */
 function printReport(type){
-  const old=document.body.innerHTML;
   const school=state.school||{};
+  const schoolName=(school.school_name||"SMKS GRAFIKA").toUpperCase();
+  const escText=(value)=>esc(value==null||value===""?"-":String(value));
+  const dateRange=(from,to)=>`Periode ${escText(fmtDate(from))} s.d. ${escText(fmtDate(to))}`;
+  const printTable=(headers,rows,colspan)=>`<table class="report-table"><thead><tr>${headers.map(h=>`<th>${h}</th>`).join("")}</tr></thead><tbody>${rows.length?rows.join(""):`<tr><td class="empty-cell" colspan="${colspan}">Tidak ada data pada periode dan filter yang dipilih.</td></tr>`}</tbody></table>`;
+  const commonKop=`<header class="school-kop">${school.logo_url?`<img src="${esc(school.logo_url)}" alt="Logo sekolah" class="school-logo">`:""}<div class="school-identity"><h1>${esc(schoolName)}</h1>${school.address?`<p>${esc(school.address)}</p>`:""}<p>${school.npsn?`NPSN ${esc(school.npsn)}`:""}${school.website?`${school.npsn?" · ":""}${esc(school.website)}`:""}</p></div></header>`;
   let title="Laporan Kesiswaan", content="";
+
   if(type==="late"){
     title="Rekap Keterlambatan";
-    content=`<h2>REKAP KETERLAMBATAN</h2><p>Periode ${fmtDate(state.lateFilters.from)} s.d. ${fmtDate(state.lateFilters.to)}</p>
-    <table>${getLateRows().map(x=>`<tr><td>${fmtDate(x.attendance_date)}</td><td>${esc(x.student?.nis)}</td><td>${esc(x.student?.full_name)}</td><td>${esc(state.classes.find(c=>c.id===x.student?.class_id)?.name||"")}</td><td>${esc(x.program?.name)}</td><td>TERLAMBAT</td></tr>`).join("")}</table>`;
-  } else if(type==="recapAttendance"){
+    const rows=getLateRows().map(x=>`<tr><td>${escText(fmtDate(x.attendance_date))}</td><td>${escText(x.student?.nis)}</td><td>${escText(x.student?.full_name)}</td><td>${escText(state.classes.find(c=>c.id===x.student?.class_id)?.name)}</td><td>${escText(x.program?.name)}</td><td>TERLAMBAT</td></tr>`);
+    content=`${commonKop}<h2 class="report-title">REKAP KETERLAMBATAN PESERTA DIDIK</h2><p class="report-period">${dateRange(state.lateFilters.from,state.lateFilters.to)}</p>${printTable(["Tanggal","NIS","Nama Peserta Didik","Kelas","Kegiatan Pembiasaan","Status"],rows,6)}`;
+  }else if(type==="recapAttendance"){
     title="Rekap Presensi";
-    content=`<h2>REKAP PRESENSI</h2><p>Periode ${fmtDate(state.recapFilters.from)} s.d. ${fmtDate(state.recapFilters.to)}</p><table>${recapRows().map(r=>`<tr><td>${esc(r.student.nis)}</td><td>${esc(r.student.full_name)}</td><td>${r.H}</td><td>${r.T}</td><td>${r.S}</td><td>${r.I}</td><td>${r.A}</td><td>${r.opportunities}</td><td>${r.attendancePct}%</td></tr>`).join("")}</table>`;
-  } else if(type==="violations"){
+    const rows=recapRows().map(r=>`<tr><td>${escText(r.student?.nis)}</td><td>${escText(r.student?.full_name)}</td><td>${escText(state.classes.find(c=>c.id===r.student?.class_id)?.name)}</td><td class="number">${r.H}</td><td class="number">${r.T}</td><td class="number">${r.S}</td><td class="number">${r.I}</td><td class="number">${r.A}</td><td class="number">${r.opportunities}</td><td class="number">${r.attendancePct}%</td><td class="number">${r.absencePct}%</td></tr>`);
+    content=`${commonKop}<h2 class="report-title">REKAPITULASI PRESENSI PESERTA DIDIK</h2><p class="report-period">${dateRange(state.recapFilters.from,state.recapFilters.to)}</p>${printTable(["NIS","Nama Peserta Didik","Kelas","H","T","S","I","A","Kesempatan","Kehadiran","Ketidakhadiran"],rows,11)}<p class="report-legend"><b>Keterangan:</b> H = Hadir, T = Terlambat, S = Sakit, I = Izin, A = Alfa.</p>`;
+  }else if(type==="violations"){
     title="Rekap Pelanggaran";
-    content=`<h2>REKAP PELANGGARAN</h2><p>Periode ${fmtDate(state.violationFilters.from)} s.d. ${fmtDate(state.violationFilters.to)}</p><table>${violationRows().map(v=>`<tr><td>${fmtDate(v.violation_date)}</td><td>${esc(v.students?.full_name)}</td><td>${esc(v.students?.classes?.name)}</td><td>${esc(v.violation_types?.name)}</td><td>${v.points}</td><td>${esc(state.followUps.filter(f=>f.violation_id===v.id).map(f=>f.action_description||f.action_type).join("; "))}</td><td>${esc(v.recorded_by||"")}</td><td>${esc(v.status||"")}</td></tr>`).join("")}</table>`;
-  } else {
+    const rows=violationRows().map(v=>{const fs=state.followUps.filter(f=>f.violation_id===v.id);const action=fs.map(f=>f.action_description||f.action_type).filter(Boolean).join("; ")||"Belum ada tindakan";return `<tr><td>${escText(fmtDate(v.violation_date))}</td><td>${escText(v.students?.full_name)}</td><td>${escText(v.students?.classes?.name)}</td><td>${escText(v.violation_types?.name)}</td><td class="number">${Number(v.points)||0}</td><td>${esc(action)}</td><td>${escText(v.recorded_by)}</td><td>${escText(v.status)}</td></tr>`;});
+    content=`${commonKop}<h2 class="report-title">REKAPITULASI PELANGGARAN PESERTA DIDIK</h2><p class="report-period">${dateRange(state.violationFilters.from,state.violationFilters.to)}</p>${printTable(["Tanggal","Nama Peserta Didik","Kelas","Jenis Pelanggaran","Poin","Tindak Lanjut","Dicatat Oleh","Status"],rows,8)}`;
+  }else{
     title="Rapor Karakter";
     const targets=raporPrintTargets();
-    if(!targets.length){ toast(state.raporPrintMode==="student"?"Pilih nama siswa terlebih dahulu.":"Pilih kelas terlebih dahulu."); return; }
+    if(!targets.length){toast(state.raporPrintMode==="student"?"Pilih nama siswa terlebih dahulu.":"Pilih kelas terlebih dahulu.");return;}
     const reportPages=targets.map((student,idx)=>{
-      const r=studentReport(student.id,state.raporFrom,state.raporTo);
-      if(!r)return "";
+      const r=studentReport(student.id,state.raporFrom,state.raporTo);if(!r)return "";
       const className=state.classes.find(c=>c.id===r.student.class_id)?.name||"-";
-      const programs=state.programs.filter(p=>r.records.some(x=>x.program.id===p.id));
+      const programs=state.programs.filter(p=>(r.records||[]).some(x=>x.program?.id===p.id));
       return `<section class="character-page ${idx<targets.length-1?"page-break":""}">
-        <div class="report-kop">${school.logo_url?`<img src="${esc(school.logo_url)}" class="report-logo">`:""}<div><h1>${esc((school.school_name||"").toUpperCase())}</h1><p>${esc(school.address||"")}</p><p>NPSN ${esc(school.npsn||"")}</p></div></div>
-        <h2 class="report-title">LAPORAN PERKEMBANGAN KARAKTER PESERTA DIDIK</h2>
-        <div class="student-info"><div><b>Nama</b><span>${esc(r.student.full_name||"-")}</span></div><div><b>Kelas</b><span>${esc(className)}</span></div><div><b>Periode</b><span>${esc(raporPeriodLabel())}</span></div></div>
+        ${commonKop}<h2 class="report-title">LAPORAN PERKEMBANGAN KARAKTER PESERTA DIDIK</h2>
+        <div class="student-info"><div><b>Nama</b><span>${escText(r.student.full_name)}</span></div><div><b>Kelas</b><span>${escText(className)}</span></div><div><b>Periode</b><span>${esc(raporPeriodLabel())}</span></div></div>
         <div class="report-summary"><b>Ringkasan Perkembangan</b><p>${esc(characterStrength(r))}</p></div>
         <h3 class="report-section">1. Perkembangan Dimensi Profil Lulusan</h3>
-        <table class="report-table"><tr><th>Dimensi Profil Lulusan</th><th>Capaian</th><th>Deskripsi Perkembangan</th></tr>${Object.values(r.byDim).map(x=>`<tr><td><b>${esc(x.dim.name)}</b></td><td class="center">${x.score!=null?`${x.score.toFixed(1)}<br><small>${esc(x.level)}</small>`:"—<br><small>Belum cukup data</small>"}</td><td>${esc(x.description||"Belum cukup data untuk menggambarkan perkembangan pada dimensi ini.")}</td></tr>`).join("")}</table>
+        <table class="report-table"><thead><tr><th>Dimensi Profil Lulusan</th><th>Capaian</th><th>Deskripsi Perkembangan</th></tr></thead><tbody>${Object.values(r.byDim).map(x=>`<tr><td><b>${esc(x.dim.name)}</b></td><td class="center">${x.score!=null?`${x.score.toFixed(1)}<br><small>${esc(x.level)}</small>`:"—<br><small>Belum cukup data</small>"}</td><td>${esc(x.description||"Belum cukup data untuk menggambarkan perkembangan pada dimensi ini.")}</td></tr>`).join("")}</tbody></table>
         <h3 class="report-section">2. Bukti Kehadiran pada Kegiatan Pembiasaan</h3>
-        <table class="report-table compact"><tr><th>Pembiasaan</th><th>Dimensi Profil Lulusan</th><th>H</th><th>T</th><th>S</th><th>I</th><th>A</th></tr>${programs.map(p=>{const c={H:0,T:0,S:0,I:0,A:0};(r.records||[]).filter(x=>x.program.id===p.id).forEach(x=>c[x.status==="HADIR"?"H":x.status==="TERLAMBAT"?"T":x.status==="SAKIT"?"S":x.status==="IZIN"?"I":"A"]++);const dims=state.programDpl.filter(x=>x.habit_program_id===p.id).map(x=>state.dimensions.find(d=>d.id===x.dpl_id)?.name).filter(Boolean).join(" + ");return `<tr><td>${esc(p.name)}</td><td>${esc(dims||"-")}</td><td>${c.H}</td><td>${c.T}</td><td>${c.S}</td><td>${c.I}</td><td>${c.A}</td></tr>`}).join("")}</table>
+        <table class="report-table compact"><thead><tr><th>Pembiasaan</th><th>Dimensi Profil Lulusan</th><th>H</th><th>T</th><th>S</th><th>I</th><th>A</th></tr></thead><tbody>${programs.length?programs.map(p=>{const c={H:0,T:0,S:0,I:0,A:0};(r.records||[]).filter(x=>x.program?.id===p.id).forEach(x=>c[x.status==="HADIR"?"H":x.status==="TERLAMBAT"?"T":x.status==="SAKIT"?"S":x.status==="IZIN"?"I":"A"]++);const dims=state.programDpl.filter(x=>x.habit_program_id===p.id).map(x=>state.dimensions.find(d=>d.id===x.dpl_id)?.name).filter(Boolean).join(" + ");return `<tr><td>${esc(p.name)}</td><td>${esc(dims||"-")}</td><td>${c.H}</td><td>${c.T}</td><td>${c.S}</td><td>${c.I}</td><td>${c.A}</td></tr>`;}).join(""):`<tr><td colspan="7" class="empty-cell">Belum ada bukti kehadiran pada periode ini.</td></tr>`}</tbody></table>
         <div class="report-note"><b>Catatan Penguatan</b><p>${esc(characterFollowUp(r))}</p></div>
         <div class="sign"><div>Mengetahui,<br>Kepala Sekolah<br><br><br><b>${esc(school.principal_name||"")}</b>${school.principal_nip?`<br>NIP. ${esc(school.principal_nip)}`:""}</div><div>Mengetahui,<br>Kesiswaan<br><br><br><b>${esc(school.kesiswaan_name||"")}</b>${school.kesiswaan_nip?`<br>NIP/NIK. ${esc(school.kesiswaan_nip)}`:""}</div></div>
       </section>`;
     }).join("");
     content=reportPages;
   }
+
   const win=window.open("","_blank");
-  if(!win){toast("Popup diblokir browser.");return;}
-  const commonKop = type === "character" ? "" : `<div class="kop"><h1>${esc((school.school_name||"SMKS GRAFIKA").toUpperCase())}</h1><p>${esc(school.address||"")}</p><p>NPSN ${esc(school.npsn||"")}</p></div>`;
-  win.document.write(`<html><head><title>${title}</title><style>@page{size:A4;margin:12mm}body{font-family:Arial,sans-serif;font-size:10px;color:#111}h2{text-align:center;font-size:16px;margin:4px}.kop{text-align:center;border-bottom:2px solid #111;padding-bottom:8px;margin-bottom:12px}.kop h1{font-size:15px;margin:0}.kop p{margin:2px;font-size:9px}table{width:100%;border-collapse:collapse;margin-top:10px}th,td{border:1px solid #222;padding:5px;font-size:8px}th{background:#eee}.report-kop{display:flex;gap:14px;align-items:center;border-bottom:3px solid #1e4fbf;padding-bottom:10px}.report-logo{width:58px;height:58px;object-fit:contain}.report-kop h1{font-size:18px;margin:0}.report-kop p{margin:2px 0;font-size:10px}.report-title{text-align:center;font-size:15px;margin:14px 0 10px}.student-info{display:grid;grid-template-columns:1fr 1fr 1fr;border:1px solid #d5d9e2}.student-info div{padding:6px 8px;border-right:1px solid #d5d9e2}.student-info div:last-child{border-right:0}.student-info b{display:block;font-size:9px;color:#667085}.student-info span{font-size:10px}.report-summary,.report-note{background:#f5f8ff;border-left:4px solid #2b63c6;padding:8px 10px;margin:10px 0}.report-summary p,.report-note p{margin:4px 0;font-size:10px;line-height:1.45}.report-section{font-size:12px;margin:12px 0 5px}.report-table{width:100%;border-collapse:collapse}.report-table th,.report-table td{border:1px solid #cfd5df;padding:5px 6px;font-size:9px;vertical-align:top}.report-table th{background:#eef4ff}.report-table .center{text-align:center}.report-table.compact th,.report-table.compact td{font-size:9px;text-align:center}.report-table.compact th:nth-child(1),.report-table.compact td:nth-child(1),.report-table.compact th:nth-child(2),.report-table.compact td:nth-child(2){text-align:left}.sign{display:flex;justify-content:space-between;margin-top:35px;text-align:center}.sign>div{width:40%}.page-break{page-break-after:always;break-after:page}.character-page{min-height:260mm;box-sizing:border-box}@media print{body{print-color-adjust:exact}.character-page{break-inside:avoid}}</style></head><body>${commonKop}${content}<script>window.onload=()=>window.print()<\/script></body></html>`);
+  if(!win){toast("Popup diblokir browser. Izinkan pop-up untuk mencetak laporan.");return;}
+  const styles=`@page{size:A4;margin:12mm}*{box-sizing:border-box}html,body{margin:0;padding:0}body{font-family:Arial,sans-serif;font-size:10px;line-height:1.4;color:#171717}.school-kop{display:flex;align-items:center;justify-content:center;gap:16px;padding:0 0 12px;margin:0 0 16px;border-bottom:3px double #222;text-align:center;min-height:76px}.school-logo{width:64px;height:64px;object-fit:contain;flex:0 0 64px}.school-identity{flex:1}.school-identity h1{font-size:17px;line-height:1.2;margin:0 0 4px;font-weight:800}.school-identity p{font-size:9px;margin:2px 0}.report-title{text-align:center;font-size:14px;letter-spacing:.25px;margin:12px 0 5px}.report-period{text-align:center;font-size:10px;margin:0 0 12px}.report-table{width:100%;border-collapse:collapse;margin:10px 0 0;table-layout:auto}.report-table th,.report-table td{border:1px solid #333;padding:6px 7px;font-size:9px;vertical-align:top;overflow-wrap:anywhere}.report-table thead{display:table-header-group}.report-table th{background:#e9edf2!important;font-weight:700;text-align:center;-webkit-print-color-adjust:exact;print-color-adjust:exact}.report-table tbody tr{break-inside:avoid}.report-table .number,.report-table .center{text-align:center}.empty-cell{text-align:center!important;padding:14px!important;color:#555}.report-legend{font-size:9px;margin-top:8px}.student-info{display:grid;grid-template-columns:1fr 1fr 1fr;border:1px solid #777;margin:12px 0}.student-info div{padding:7px 8px;border-right:1px solid #777}.student-info div:last-child{border-right:0}.student-info b{display:block;font-size:9px;color:#444}.student-info span{font-size:10px}.report-summary,.report-note{background:#f5f8ff;border-left:4px solid #2b63c6;padding:8px 10px;margin:10px 0;-webkit-print-color-adjust:exact;print-color-adjust:exact}.report-summary p,.report-note p{margin:4px 0;font-size:10px;line-height:1.45}.report-section{font-size:12px;margin:12px 0 5px}.report-table.compact th,.report-table.compact td{font-size:9px;text-align:center}.report-table.compact th:nth-child(-n+2),.report-table.compact td:nth-child(-n+2){text-align:left}.sign{display:flex;justify-content:space-between;gap:30px;margin-top:30px;text-align:center}.sign>div{width:42%}.page-break{break-after:page;page-break-after:always}.character-page{min-height:260mm;position:relative}.character-page .school-kop{margin-bottom:12px}@media print{body{-webkit-print-color-adjust:exact;print-color-adjust:exact}.report-table tr,.student-info,.report-summary,.report-note{break-inside:avoid}.character-page{break-inside:avoid}}`;
+  win.document.open();
+  win.document.write(`<!doctype html><html lang="id"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(title)}</title><style>${styles}</style></head><body>${content}</body></html>`);
+  // Cetak dari window induk; hindari script inline di dokumen hasil document.write.
+  win.onload=async()=>{
+    try{
+      if(win.document.fonts?.ready) await win.document.fonts.ready;
+      const imgs=[...win.document.images];
+      await Promise.all(imgs.map(img=>img.complete?Promise.resolve():new Promise(resolve=>{img.onload=img.onerror=resolve;})));
+    }catch(e){}
+    win.focus();
+    setTimeout(()=>win.print(),250);
+  };
   win.document.close();
 }
-
 function applySidebarPreference(){
   const compact=localStorage.getItem("kesiswaan_sidebar_collapsed")==="1";
   document.getElementById("appRoot")?.classList.toggle("sidebar-collapsed",compact);
