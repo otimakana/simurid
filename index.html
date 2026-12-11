@@ -913,7 +913,7 @@ const state = {
   raporClassId:"",
   raporPrintMode:"all",
   raporPrintStudent:"",
-  raporPrintDate:todayISO(),
+  raporPrintDate:"2026-12-18",
   raporPrintPlace:"Tangerang",
   raporPeriodType:"month",
   raporAcademicYear:"",
@@ -1025,6 +1025,65 @@ function statusOptions(value=""){
   return `<option value="">Semua Status</option>${["Selesai","Dipantau"].map(x=>`<option ${x===value?"selected":""}>${x}</option>`).join("")}`;
 }
 
+/* =========================================================
+   CACHE DATABASE BROWSER (IndexedDB)
+   Cache dipisahkan per akun, hanya untuk mempercepat pembacaan.
+   Supabase tetap menjadi sumber data utama dan selalu direvalidasi.
+   ========================================================= */
+const SIMURID_CACHE_DB="simurid-kesiswaan-cache-v1";
+const SIMURID_CACHE_STORE="records";
+let simuridCacheDbPromise=null;
+function openSimuridCacheDb(){
+  if(!("indexedDB" in window))return Promise.resolve(null);
+  if(simuridCacheDbPromise)return simuridCacheDbPromise;
+  simuridCacheDbPromise=new Promise(resolve=>{
+    try{
+      const req=indexedDB.open(SIMURID_CACHE_DB,1);
+      req.onupgradeneeded=()=>{
+        const db=req.result;
+        if(!db.objectStoreNames.contains(SIMURID_CACHE_STORE))db.createObjectStore(SIMURID_CACHE_STORE,{keyPath:"key"});
+      };
+      req.onsuccess=()=>resolve(req.result);
+      req.onerror=()=>resolve(null);
+      req.onblocked=()=>resolve(null);
+    }catch(e){resolve(null);}
+  });
+  return simuridCacheDbPromise;
+}
+async function readSimuridCache(key){
+  const db=await openSimuridCacheDb();if(!db)return null;
+  return new Promise(resolve=>{
+    try{const tx=db.transaction(SIMURID_CACHE_STORE,"readonly"),req=tx.objectStore(SIMURID_CACHE_STORE).get(key);
+      req.onsuccess=()=>resolve(req.result||null);req.onerror=()=>resolve(null);
+    }catch(e){resolve(null);}
+  });
+}
+async function writeSimuridCache(key,data){
+  const db=await openSimuridCacheDb();if(!db)return;
+  return new Promise(resolve=>{
+    try{const tx=db.transaction(SIMURID_CACHE_STORE,"readwrite");
+      tx.objectStore(SIMURID_CACHE_STORE).put({key,data,savedAt:Date.now()});
+      tx.oncomplete=()=>resolve(true);tx.onerror=()=>resolve(false);tx.onabort=()=>resolve(false);
+    }catch(e){resolve(false);}
+  });
+}
+async function clearSimuridUserCache(userId){
+  if(!userId)return;const db=await openSimuridCacheDb();if(!db)return;
+  return new Promise(resolve=>{
+    try{const tx=db.transaction(SIMURID_CACHE_STORE,"readwrite"),store=tx.objectStore(SIMURID_CACHE_STORE),req=store.openCursor();
+      req.onsuccess=()=>{const cur=req.result;if(!cur)return;if(String(cur.key).startsWith(`user:${userId}:`))cur.delete();cur.continue();};
+      tx.oncomplete=()=>resolve(true);tx.onerror=()=>resolve(false);
+    }catch(e){resolve(false);}
+  });
+}
+function cacheUserPrefix(){return `user:${state.user?.id||"anonymous"}:`;}
+function applyBootstrapSnapshot(d){
+  state.school=d.school||null;state.classes=d.classes||[];state.students=d.students||[];
+  state.programs=d.programs||[];state.dimensions=d.dimensions||[];state.programDpl=d.programDpl||[];
+  state.violations=d.violations||[];state.violationTypes=d.violationTypes||[];
+  state.followUps=d.followUps||[];state.characterNotes=d.characterNotes||[];state.calendar=d.calendar||[];
+}
+
 /**
  * Ambil presensi hanya pada rentang yang dibutuhkan.
  * Supabase/PostgREST dapat membatasi hasil satu request, jadi rentang tetap
@@ -1062,23 +1121,31 @@ let attendanceCacheRange={from:null,to:null};
 
 async function ensureAttendanceRange(fromDate,toDate,force=false){
   if(!fromDate || !toDate)return;
-  // Jika range sama dan tidak dipaksa, gunakan cache.
-  // Setelah SAVE, force=true agar data terbaru selalu diambil dari Supabase.
   if(!force && attendanceCacheRange.from===fromDate && attendanceCacheRange.to===toDate)return;
-
+  const requestKey=`${cacheUserPrefix()}attendance:${fromDate}:${toDate}`;
+  if(!force){
+    const cached=await readSimuridCache(requestKey);
+    if(cached?.data && (attendanceCacheRange.from!==fromDate || attendanceCacheRange.to!==toDate)){
+      state.attendance=cached.data;attendanceCacheRange={from:fromDate,to:toDate};
+      console.log("[SIMURID] Attendance loaded from IndexedDB:",state.attendance.length);
+      // Data cache ditampilkan dahulu, kemudian disegarkan dari Supabase.
+      const cacheOwner=state.user?.id;
+      fetchAttendanceRange(fromDate,toDate).then(async fresh=>{
+        if(state.user?.id!==cacheOwner)return;
+        await writeSimuridCache(requestKey,fresh);
+        if(attendanceCacheRange.from===fromDate&&attendanceCacheRange.to===toDate){state.attendance=fresh;render();}
+      }).catch(e=>console.warn("Attendance background refresh:",e));
+      return;
+    }
+  }
   const data=await fetchAttendanceRange(fromDate,toDate);
-  state.attendance=data||[];
-  attendanceCacheRange={from:fromDate,to:toDate};
+  state.attendance=data||[];attendanceCacheRange={from:fromDate,to:toDate};
+  await writeSimuridCache(requestKey,state.attendance);
   console.log("[SIMURID] Attendance cache:",state.attendance.length,"records",attendanceCacheRange);
 }
 
-async function loadAll(){
-  state.loading=true; renderLoading();
-
-  const [
-    school, classes, students, programs, dims, pdpl,
-    violations, vtypes, followups, calendar, characterNotes
-  ] = await Promise.all([
+async function fetchBootstrapSnapshot(){
+  const [school,classes,students,programs,dims,pdpl,violations,vtypes,followups,calendar,characterNotes]=await Promise.all([
     supabaseClient.from("school_settings").select("*").limit(1).maybeSingle(),
     supabaseClient.from("classes").select("id,name,grade,major,homeroom_teacher_id,is_active").eq("is_active",true).order("name"),
     supabaseClient.from("students").select("id,auth_user_id,nis,nisn,full_name,class_id,gender,is_active,classes(id,name,grade,major)").eq("is_active",true).order("full_name"),
@@ -1091,30 +1158,44 @@ async function loadAll(){
     supabaseClient.from("school_calendar").select("*").order("calendar_date").limit(50000),
     supabaseClient.from("student_character_notes").select("*").order("activity_date",{ascending:false}).limit(50000)
   ]);
-
   const results=[school,classes,students,programs,dims,pdpl,violations,vtypes,followups,calendar,characterNotes];
-  const bad=results.find(r=>r.error);
-  if(bad) throw bad.error;
-
-  state.school=school.data||null;
-  state.classes=classes.data||[];
-  state.students=students.data||[];
-  state.programs=programs.data||[];
-  state.dimensions=dims.data||[];
-  state.programDpl=pdpl.data||[];
-  state.attendance=[];
-  attendanceCacheRange={from:null,to:null};
-  state.violations=violations.data||[];
-  state.violationTypes=vtypes.data||[];
-  state.followUps=followups.data||[];
-  state.characterNotes=characterNotes.data||[];
-  state.calendar=calendar.data||[];
-
-  // Saat login cukup ambil minggu presensi yang sedang dibuka.
-  const dates=weekDates();
-  await ensureAttendanceRange(dates[0],dates[4]);
-
-  state.loading=false;
+  const bad=results.find(r=>r.error);if(bad)throw bad.error;
+  return {school:school.data||null,classes:classes.data||[],students:students.data||[],programs:programs.data||[],dimensions:dims.data||[],programDpl:pdpl.data||[],violations:violations.data||[],violationTypes:vtypes.data||[],followUps:followups.data||[],calendar:calendar.data||[],characterNotes:characterNotes.data||[]};
+}
+async function refreshBootstrapData(background=false){
+  const cacheOwner=state.user?.id;
+  const cacheKey=`${cacheUserPrefix()}bootstrap`;
+  try{
+    const snapshot=await fetchBootstrapSnapshot();
+    // Jangan biarkan respons lama mengisi state setelah akun berganti/logout.
+    if(state.user?.id!==cacheOwner)return false;
+    applyBootstrapSnapshot(snapshot);
+    await writeSimuridCache(cacheKey,snapshot);
+    state.loading=false;
+    if(background){render();console.log("[SIMURID] Bootstrap data refreshed from Supabase.");}
+    return true;
+  }catch(e){
+    state.loading=false;console.error("[SIMURID] Refresh data:",e);
+    if(!background)throw e;
+    toast("Data cache ditampilkan; pembaruan server gagal. Periksa koneksi.");
+    return false;
+  }
+}
+async function loadAll(force=false){
+  state.loading=true;renderLoading();
+  const key=`${cacheUserPrefix()}bootstrap`;
+  const cached=await readSimuridCache(key);
+  if(cached?.data && !force){
+    applyBootstrapSnapshot(cached.data);
+    state.loading=false;
+    console.log("[SIMURID] Bootstrap loaded from IndexedDB; age:",Math.round((Date.now()-(cached.savedAt||0))/1000),"seconds");
+    // Tampilkan data cache agar aplikasi segera siap, lalu sinkronkan di belakang.
+    refreshBootstrapData(true);
+  }else{
+    await refreshBootstrapData(false);
+  }
+  state.attendance=[];attendanceCacheRange={from:null,to:null};
+  const dates=weekDates();await ensureAttendanceRange(dates[0],dates[4]);
   console.log("[SIMURID] Initial attendance cache:",state.attendance.length,"records");
 }
 
@@ -1249,8 +1330,12 @@ async function login(){
   }catch(e){showLogin(e.message||"Login gagal");}
 }
 async function logout(){
+  const previousUserId=state.user?.id;
   await supabaseClient.auth.signOut();
+  await clearSimuridUserCache(previousUserId);
   state.user=null;state.profile=null;state.school=null;state.profiles=[];state.attendanceDraft={};
+  state.students=[];state.classes=[];state.programs=[];state.dimensions=[];state.programDpl=[];state.attendance=[];state.violations=[];state.violationTypes=[];state.followUps=[];state.characterNotes=[];state.calendar=[];
+  attendanceCacheRange={from:null,to:null};
   showLogin();
 }
 
@@ -2281,7 +2366,7 @@ async function importStudents(){
   state.importRows=[];
   state.importClassMap={};
 
-  await loadAll();
+  await loadAll(true);
   updateIdentity();
   render();
 
@@ -2326,7 +2411,7 @@ function openStudent(id=""){
       const payload={nis:document.getElementById("fNis").value.trim(),nisn:document.getElementById("fNisn").value.trim()||null,full_name:document.getElementById("fName").value.trim(),class_id:document.getElementById("fClass").value,gender:document.getElementById("fGender").value||null,is_active:document.getElementById("fActive").value==="true"};
       if(!payload.nis||!payload.full_name||!payload.class_id)throw new Error("NIS, nama, dan kelas wajib diisi.");
       const q=id?supabaseClient.from("students").update(payload).eq("id",id):supabaseClient.from("students").insert(payload);
-      const {error}=await q;if(error)throw error;await loadAll();updateIdentity();render();toast("Data siswa tersimpan.");
+      const {error}=await q;if(error)throw error;await loadAll(true);updateIdentity();render();toast("Data siswa tersimpan.");
     });
 }
 
@@ -2341,28 +2426,29 @@ views.pelanggaran=()=>{
   </div>`);
 };
 function openViolation(){
+  // Form ringkas: admin cukup memilih tanggal, siswa, dan jenis pelanggaran.
+  const classes=[...state.classes].sort((a,b)=>String(a.name||"").localeCompare(String(b.name||"")));
+  const studentOptions=classes.map(c=>{
+    const students=state.students.filter(s=>s.class_id===c.id).sort((a,b)=>String(a.full_name||"").localeCompare(String(b.full_name||"")));
+    return students.length?`<optgroup label="${esc(c.name)}">${students.map(s=>`<option value="${s.id}">${esc(s.full_name)}</option>`).join("")}</optgroup>`:"";
+  }).join("")+state.students.filter(s=>!state.classes.some(c=>c.id===s.class_id)).map(s=>`<option value="${s.id}">${esc(s.full_name)}</option>`).join("");
+  const typeOptions=[...state.violationTypes].sort((a,b)=>String(a.name||"").localeCompare(String(b.name||""))).map(v=>`<option value="${v.id}">${esc(v.name)}</option>`).join("");
   openModal("Catat Pelanggaran",`
     <div class="form-grid">
-      <div class="field"><label>Tanggal</label><input class="input" id="vDate" type="date" value="${todayISO()}"></div>
-      <div class="field"><label>Siswa</label><select class="select" id="vStudent">${state.students.map(s=>`<option value="${s.id}">${esc(s.full_name)} — ${esc(state.classes.find(c=>c.id===s.class_id)?.name||"")}</option>`).join("")}</select></div>
-      <div class="field full"><label>Jenis Pelanggaran</label><select class="select" id="vType" onchange="syncViolationPoints()">${state.violationTypes.map(v=>`<option value="${v.id}" data-points="${v.points}">${esc(v.name)} — ${v.points} poin</option>`).join("")}</select></div>
-      <div class="field"><label>Poin</label><input class="input" id="vPoints" type="number" readonly></div>
-      <div class="field"><label>Status</label><select class="select" id="vStatus"><option>Selesai</option><option>Dipantau</option></select></div>
-      <div class="field full"><label>Penjelasan Kejadian</label><textarea class="textarea" id="vDesc" placeholder="Jelaskan kejadian..."></textarea></div>
+      <div class="field"><label>Tanggal</label><input class="input" id="vDate" type="date" value="${todayISO()}" required></div>
+      <div class="field"><label>Siswa</label><select class="select" id="vStudent" required><option value="">Pilih siswa</option>${studentOptions}</select></div>
+      <div class="field full"><label>Jenis Pelanggaran</label><select class="select" id="vType" required><option value="">Pilih jenis pelanggaran</option>${typeOptions}</select></div>
     </div>`,
     async()=>{
+      const studentId=document.getElementById("vStudent").value;
       const type=state.violationTypes.find(x=>x.id===document.getElementById("vType").value);
-      if(!type)throw new Error("Jenis pelanggaran belum tersedia.");
-      const payload={violation_date:document.getElementById("vDate").value,student_id:document.getElementById("vStudent").value,violation_type_id:type.id,points:type.points,description:document.getElementById("vDesc").value.trim()||null,status:document.getElementById("vStatus").value,recorded_by:state.user.id};
+      if(!studentId)throw new Error("Pilih siswa terlebih dahulu.");
+      if(!type)throw new Error("Pilih jenis pelanggaran.");
+      const payload={violation_date:document.getElementById("vDate").value,student_id:studentId,violation_type_id:type.id,points:type.points,description:null,status:"Selesai",recorded_by:state.user.id};
       const {error}=await supabaseClient.from("student_violations").insert(payload);if(error)throw error;
-      await loadAll();updateIdentity();render();toast("Pelanggaran tersimpan.");
-    },"Simpan Pelanggaran"
+      await loadAll(true);updateIdentity();render();toast("Pelanggaran tersimpan.");
+    },"Simpan"
   );
-  setTimeout(syncViolationPoints,0);
-}
-function syncViolationPoints(){
-  const s=document.getElementById("vType"),p=document.getElementById("vPoints");if(!s||!p)return;
-  const x=state.violationTypes.find(v=>v.id===s.value);p.value=x?.points||0;
 }
 views.tindaklanjut=()=>{
   const map={};state.followUps.forEach(f=>(map[f.violation_id]??=[]).push(f));
@@ -2390,7 +2476,7 @@ function openFollow(violationId){
     async()=>{
       const payload={violation_id:violationId,follow_up_date:document.getElementById("fDate").value,actor_id:state.user.id,recorded_by:state.user.id,action_type:document.getElementById("fAction").value,action_description:document.getElementById("fActionDesc").value.trim()||null,status:document.getElementById("fFollowStatus").value,notes:document.getElementById("fNotes").value.trim()||null};
       const {error}=await supabaseClient.from("violation_follow_ups").insert(payload);if(error)throw error;
-      await loadAll();render();toast("Tindak lanjut tersimpan.");
+      await loadAll(true);render();toast("Tindak lanjut tersimpan.");
     },"Simpan Tindakan");
 }
 
@@ -2454,7 +2540,7 @@ function openViolationType(id=""){
       const payload={name:document.getElementById("vtName").value.trim(),points:Number(document.getElementById("vtPoints").value)||0,is_active:document.getElementById("vtActive").value==="true",description:document.getElementById("vtDesc").value.trim()||null};
       if(!payload.name)throw new Error("Nama jenis wajib diisi.");
       const q=id?supabaseClient.from("violation_types").update(payload).eq("id",id):supabaseClient.from("violation_types").insert(payload);
-      const {error}=await q;if(error)throw error;await loadAll();render();toast("Master jenis pelanggaran tersimpan.");
+      const {error}=await q;if(error)throw error;await loadAll(true);render();toast("Master jenis pelanggaran tersimpan.");
     });
 }
 
@@ -2489,7 +2575,7 @@ function openActivity(id=""){
       const dpls=Array.from(document.getElementById("pDpl").selectedOptions).map(o=>o.value);
       if(id){const {error}=await supabaseClient.from("habit_program_dpl").delete().eq("habit_program_id",programId);if(error)throw error;}
       if(dpls.length){const {error}=await supabaseClient.from("habit_program_dpl").insert(dpls.map(dpl_id=>({habit_program_id:programId,dpl_id})));if(error)throw error;}
-      await loadAll();render();toast("Pembiasaan tersimpan.");
+      await loadAll(true);render();toast("Pembiasaan tersimpan.");
     });
 }
 
@@ -2522,7 +2608,7 @@ function openCalendar(date=todayISO()){
       const payload={calendar_date:document.getElementById("cDate").value,status:document.getElementById("cStatus").value,title:document.getElementById("cTitle").value.trim()||null,description:document.getElementById("cDesc").value.trim()||null,created_by:state.user.id};
       const {data:old}=await supabaseClient.from("school_calendar").select("id").eq("calendar_date",payload.calendar_date).maybeSingle();
       const q=old?.id?supabaseClient.from("school_calendar").update(payload).eq("id",old.id):supabaseClient.from("school_calendar").insert(payload);
-      const {error}=await q;if(error)throw error;await loadAll();render();toast("Kalender tersimpan.");
+      const {error}=await q;if(error)throw error;await loadAll(true);render();toast("Kalender tersimpan.");
     });
 }
 
@@ -2628,18 +2714,19 @@ function attendanceAttention(r){
   return `<div class="attendance-attention"><strong>⚠ Catatan Perhatian Kehadiran</strong><ul>${notes.map(x=>`<li>${x}</li>`).join("")}</ul></div>`;
 }
 function studentViolationReport(studentId,from,to){
-  const rows=(state.violations||[]).filter(v=>v.student_id===studentId && v.violation_date>=from && v.violation_date<=to).sort((a,b)=>String(a.violation_date).localeCompare(String(b.violation_date)));
-  const totalPoints=rows.reduce((sum,v)=>sum+(Number(v.points)||0),0);
-  return {rows,totalPoints};
+  const rows=(state.violations||[]).filter(v=>v.student_id===studentId && v.violation_date>=from && v.violation_date<=to);
+  const grouped=new Map();
+  rows.forEach(v=>{
+    const name=v.violation_types?.name||"Jenis pelanggaran tidak tercantum";
+    grouped.set(name,(grouped.get(name)||0)+1);
+  });
+  return {rows,items:[...grouped.entries()].map(([name,count])=>({name,count})).sort((a,b)=>a.name.localeCompare(b.name,"id"))};
 }
 function studentViolationSection(studentId,from,to,print=false){
   const data=studentViolationReport(studentId,from,to);
   const wrapClass=print?"student-violation-section print-violation-section":"student-violation-section";
-  if(!data.rows.length) return `<section class="${wrapClass}"><div class="section-title"><span>5.</span> Pelanggaran Siswa</div><p class="violation-empty">Tidak ada catatan pelanggaran siswa pada periode ini di database.</p></section>`;
-  return `<section class="${wrapClass}"><div class="section-title"><span>5.</span> Pelanggaran Siswa <small class="violation-total-points">Total ${data.totalPoints} poin</small></div><div class="student-violation-list">${data.rows.map(v=>{
-    const followups=(state.followUps||[]).filter(f=>f.violation_id===v.id).sort((a,b)=>String(a.follow_up_date||a.created_at||"").localeCompare(String(b.follow_up_date||b.created_at||"")));
-    return `<article class="student-violation-item"><div class="student-violation-head"><div><strong>${esc(v.violation_types?.name||"Jenis pelanggaran tidak tercantum")}</strong><small>${esc(fmtDate(v.violation_date))} · ${esc(v.status||"Status tidak tercatat")}</small></div><span class="violation-points">${Number(v.points)||0} poin</span></div>${v.description?`<p class="violation-description">${esc(v.description)}</p>`:""}<div class="violation-followups"><b>Penanganan / tindak lanjut</b>${followups.length?`<ol>${followups.map(f=>`<li><strong>${esc(f.action_type||"Tindakan")}</strong> <small>(${esc(fmtDate(f.follow_up_date))} · ${esc(f.status||"-")})</small>${f.action_description?`<p>${esc(f.action_description)}</p>`:""}${f.notes?`<p class="followup-note">Catatan: ${esc(f.notes)}</p>`:""}</li>`).join("")}</ol>`:`<p class="violation-no-followup">Belum ada tindak lanjut yang tercatat di database.</p>`}</div></article>`;
-  }).join("")}</div></section>`;
+  if(!data.items.length) return `<section class="${wrapClass}"><div class="section-title">Catatan Pelanggaran</div><p class="violation-empty">Tidak ada catatan pelanggaran pada periode ini.</p></section>`;
+  return `<section class="${wrapClass}"><div class="section-title">Catatan Pelanggaran</div><ul class="character-note-list">${data.items.map(item=>`<li class="character-note-item">${esc(item.name)} <strong>(${item.count} kali)</strong></li>`).join("")}</ul></section>`;
 }
 
 
@@ -2698,7 +2785,7 @@ function strengtheningSnapshot(studentId, compact=false){
   const themeRows=programs.map(p=>({name:p.name,percent:programAttendancePercent(r,p)})).filter(x=>x.percent!=null).sort((a,b)=>b.percent-a.percent);
   const dplHtml=dpl.map(x=>`<span class="strength-dpl-chip"><span>${esc(x.dim.name)}</span><b>${x.score==null?"—":x.score.toFixed(1)+"/4"}</b><small>${esc(x.level)}</small></span>`).join("");
   const themeHtml=themeRows.slice(0,3).map(x=>`<span class="strength-theme-chip">${esc(x.name)} <b>${x.percent.toFixed(0)}%</b></span>`).join("")||`<small class="strength-muted">Belum ada data pembiasaan</small>`;
-  const violationHtml=violations.rows.length?`<span class="strength-status has-violation">Ada ${violations.rows.length} catatan · ${violations.totalPoints} poin</span>`:`<span class="strength-status no-violation">Tidak ada pelanggaran</span>`;
+  const violationHtml=violations.rows.length?`<span class="strength-status has-violation">Ada ${violations.rows.length} catatan</span>`:`<span class="strength-status no-violation">Tidak ada pelanggaran</span>`;
   return `<div class="strength-snapshot ${compact?"is-compact":""}">
     <div class="strength-snapshot-head"><strong>Ringkasan perkembangan</strong><span class="strength-level">${esc(level)}</span></div>
     <div class="strength-snapshot-meta"><span>8 DPL: ${scored.length}/${dpl.length} terukur</span><span>Kehadiran: ${attendance.percent.toFixed(1)}%</span></div>
@@ -2729,37 +2816,37 @@ function programDplNames(programId){
 function characterReportSections(r,print=false){
   const programs=state.programs.filter(p=>(r.records||[]).some(x=>x.program?.id===p.id));
   const percentRows=programs.map(p=>({p,percent:programAttendancePercent(r,p),dpls:programDplNames(p.id)}));
-  const dims=Object.values(r.byDim);
+  const dims=Object.values(r.byDim||{});
   const discipline=attendanceSummary(r);
   const wrap=print?"report-table compact":"table";
   const heading=(n,t)=>print?`<h3 class="report-section">${n}. ${t}</h3>`:`<div class="section-title"><span>${n}.</span> ${t}</div>`;
   const themeTable=`<div class="${print?"":"table-wrap"}"><table class="${wrap}"><thead><tr><th>Tema Pembiasaan</th><th>DPL yang Dikembangkan</th><th>Persentase</th><th>Kategori</th></tr></thead><tbody>
     ${percentRows.length?percentRows.map(x=>`<tr><td><strong>${esc(x.p.name)}</strong></td><td>${esc(x.dpls.join(" · ")||"Belum dipetakan")}</td><td class="center"><strong>${x.percent==null?"—":x.percent.toFixed(1)+"%"}</strong></td><td class="center"><strong>${esc(characterPercentLevel(x.percent))}</strong></td></tr>`).join(""):`<tr><td colspan="4" class="empty-cell">Belum ada data pembiasaan pada periode ini.</td></tr>`}
     </tbody></table></div>`;
-  const dimensionDescriptions=`<div class="character-dimension-descriptions"><h4>Uraian Perkembangan Dimensi Profil Lulusan</h4><table class="${wrap}"><thead><tr><th>Dimensi Profil Lulusan</th><th>Capaian</th><th>Kategori</th><th>Deskripsi Perkembangan</th></tr></thead><tbody>
+  const dimensionDescriptions=`<div class="character-dimension-descriptions"><table class="${wrap}"><thead><tr><th>Dimensi Profil Lulusan</th><th>Capaian</th><th>Kategori</th><th>Deskripsi Perkembangan</th></tr></thead><tbody>
     ${dims.map(x=>`<tr><td><strong>${esc(x.dim.name)}</strong></td><td class="center">${x.score==null?"—":x.score.toFixed(1)+" / 4"}</td><td class="center">${esc(x.level)}</td><td>${esc(x.description||"Belum cukup data untuk menggambarkan perkembangan pada dimensi ini.")}</td></tr>`).join("")}
     </tbody></table></div>`;
   return `
-    ${heading(1,"Rekap Kehadiran")}
+    ${heading(1,"Ringkasan Perkembangan")}
+    <div class="report-summary"><p>${esc(characterStrength(r))}</p></div>
+    ${heading(2,"Rekap Kehadiran")}
     ${attendanceCards(r)}
     ${attendanceAttention(r)}
     <p class="character-method-note">Persentase kehadiran dihitung dari Hadir + Terlambat dibandingkan seluruh presensi yang sudah tercatat. Data yang belum diinput tidak dianggap Alfa.</p>
-    ${heading(2,"Laporan Ekstrakurikuler")}
-    ${noteListHtml(r.student.id,"extracurricular","Belum ada catatan khusus dari pembina ekstrakurikuler pada periode ini.")}
     ${heading(3,"Persentase Pembiasaan Baik")}
     ${themeTable}
+    ${heading(4,"Uraian Perkembangan Dimensi Profil Lulusan")}
     ${dimensionDescriptions}
-    ${heading(4,"Keaktifan Siswa")}
-    ${noteListHtml(r.student.id,"student_activity","Belum ada catatan keaktifan siswa pada periode ini.")}
-    ${heading(5,"Pelanggaran Siswa")}
+    ${heading(5,"Keaktifan Siswa")}
+    ${noteListHtml(r.student.id,"student_activity","Belum ada catatan keaktifan siswa yang diinput melalui aplikasi pada periode ini.")}
+    ${heading(6,"Pelanggaran Siswa")}
     <div class="discipline-summary"><strong>Rekap kedisiplinan:</strong> ${discipline.T} kali terlambat, ${discipline.A} kali alfa, ${discipline.S} kali sakit, dan ${discipline.I} kali izin. Persentase kehadiran ${discipline.percent.toFixed(1)}%.</div>
     ${studentViolationSection(r.student.id,state.raporFrom,state.raporTo,print)}
-    ${heading(6,"Penguatan Kesiswaan")}
-    ${strengtheningSnapshot(r.student.id,false)}
-    ${noteListHtml(r.student.id,"student_strengthening","Belum ada catatan penguatan dari kesiswaan.")}
-    ${heading(7,"Komitmen Siswa")}
+    ${heading(7,"Penguatan Kesiswaan")}
+    ${noteListHtml(r.student.id,"student_strengthening","Belum ada catatan penguatan kesiswaan yang diinput melalui aplikasi pada periode ini.")}
+    ${heading(8,"Komitmen Siswa")}
     <div class="handwrite-box" aria-label="Ruang tulis komitmen siswa"></div>
-    ${heading(8,"Tanggapan Orang Tua")}
+    ${heading(9,"Tanggapan Orang Tua")}
     <div class="handwrite-box parent-handwrite" aria-label="Ruang tulis tanggapan orang tua"></div>
   `;
 }
@@ -2991,7 +3078,6 @@ views.rapor=()=>{
       <div class="field"><label>Tanggal Cetak</label><input class="input" id="raporPrintDate" type="date" value="${esc(state.raporPrintDate||todayISO())}" onchange="state.raporPrintDate=this.value"></div>
       <div class="field"><label>Ukuran kertas</label><select class="select" id="raporPaperSize"><option value="A4">A4</option><option value="F4">F4 / Folio</option></select></div>
       <div class="field"><label>Margin</label><select class="select" id="raporPaperMargin"><option value="12">Normal · 12 mm</option><option value="10">Sempit · 10 mm</option><option value="15">Lebar · 15 mm</option></select></div>
-      <div class="field"><label>Posisi TTD Kepala Sekolah</label><select class="select" id="raporSignatureLayout"><option value="below">Di bawah · tengah</option><option value="inline">Sejajar · tiga kolom</option></select></div>
       <button class="btn btn-primary" onclick="printReport('character')">🖨 Cetak ${state.raporPrintMode==="student"?"Siswa":"Semua"}</button>
       <button class="btn btn-secondary" onclick="exportCharacterExcel()">⬇ Unduh Excel</button>
     </div>
@@ -2999,7 +3085,6 @@ views.rapor=()=>{
   <div style="margin-top:9px;color:#70778a;font-size:9px">Periode cetak: <b>${esc(raporPeriodLabel())}</b>. Pilih <b>Kelas</b> terlebih dahulu. Untuk cetak satu siswa, pilih <b>Berdasarkan Nama</b> lalu pilih nama siswa.</div></div>
   ${!r?`<div class="card empty">Belum ada siswa pada kelas yang dipilih.</div>`:`<div class="card rapor-preview-card">
     <div class="rapor-preview-head"><div><span class="eyebrow">LAPORAN PERKEMBANGAN KARAKTER</span><h2>${esc(r.student.full_name)}</h2><p>${esc(className)} · ${esc(raporPeriodLabel())}</p></div><div class="score-puck"><strong>${Object.values(r.byDim).filter(x=>x.score!=null).length? (Object.values(r.byDim).filter(x=>x.score!=null).reduce((a,x)=>a+x.score,0)/Object.values(r.byDim).filter(x=>x.score!=null).length).toFixed(1):"—"}</strong><span>rata-rata</span></div></div>
-    <div class="rapor-summary"><strong>Ringkasan Perkembangan</strong><p>${esc(characterStrength(r))}</p></div>
     ${characterReportSections(r,false)}
   </div>`}`);
 };
@@ -3031,7 +3116,7 @@ views.pengaturan=()=>{
 async function saveSchoolSettings(){
   const payload={school_name:document.getElementById("ssName").value.trim(),npsn:document.getElementById("ssNpsn").value.trim()||null,address:document.getElementById("ssAddress").value.trim()||null,village:document.getElementById("ssVillage").value.trim()||null,district:document.getElementById("ssDistrict").value.trim()||null,city_regency:document.getElementById("ssCity").value.trim()||null,province:document.getElementById("ssProvince").value.trim()||null,principal_name:document.getElementById("ssPrincipal").value.trim()||null,principal_nip:document.getElementById("ssNip").value.trim()||null,kesiswaan_name:document.getElementById("ssKesiswaan").value.trim()||null,kesiswaan_nip:document.getElementById("ssKesiswaanNip").value.trim()||null,logo_url:document.getElementById("ssLogo").value.trim()||null,website:document.getElementById("ssWebsite").value.trim()||null,updated_by:state.user.id};
   let q=state.school?.id?supabaseClient.from("school_settings").update(payload).eq("id",state.school.id):supabaseClient.from("school_settings").insert(payload);
-  const {error}=await q;if(error)throw error;await loadAll();updateIdentity();render();toast("Pengaturan tersimpan.");
+  const {error}=await q;if(error)throw error;await loadAll(true);updateIdentity();render();toast("Pengaturan tersimpan.");
 }
 
 /* ---------------- Printing ---------------- */
@@ -3072,15 +3157,19 @@ function printReport(type){
       const programs=state.programs.filter(p=>(r.records||[]).some(x=>x.program?.id===p.id));
       return `<section class="character-page ${idx<targets.length-1?"page-break":""}">
         ${commonKop}<h2 class="report-title">LAPORAN PERKEMBANGAN KARAKTER PESERTA DIDIK</h2>
-        <div class="student-info"><div><b>Nama</b><span>${escText(r.student.full_name)}</span></div><div><b>Kelas</b><span>${escText(className)}</span></div><div><b>Periode</b><span>${esc(raporPeriodLabel())}</span></div></div>
-        <div class="report-summary"><b>Ringkasan Perkembangan</b><p>${esc(characterStrength(r))}</p></div>
+        <div class="student-info"><div><b>Nama :</b><span>${escText(r.student.full_name)}</span></div><div><b>Kelas :</b><span>${escText(className)}</span></div><div><b>Periode Penilaian :</b><span>${esc(raporPeriodLabel())}</span></div></div>
         ${characterReportSections(r,true)}
-        <div class="signature-layout">
-          <div class="signature-top">
-            <div class="signature-block"><div>Orang Tua / Wali</div><div class="signature-space"></div><b>....................................</b></div>
-            <div class="signature-block"><div class="signature-place-date">${esc(state.raporPrintPlace||"Tangerang")}, ${esc(new Date(`${state.raporPrintDate||todayISO()}T00:00:00`).toLocaleDateString("id-ID",{day:"numeric",month:"long",year:"numeric"}))}</div><div>Kesiswaan</div><div class="signature-space"></div><b>${esc(school.kesiswaan_name||"")}</b>${school.kesiswaan_nip?`<div>NIP. ${esc(school.kesiswaan_nip)}</div>`:""}</div>
+        <div class="signature-layout signature-five">
+          <div class="signature-place-date">${esc(state.raporPrintPlace||"Tangerang")}, ${esc(new Date(`${state.raporPrintDate||"2026-12-18"}T00:00:00`).toLocaleDateString("id-ID",{day:"numeric",month:"long",year:"numeric"}))}</div>
+          <div class="signature-five-grid signature-five-top">
+            <div class="signature-block"><div>Siswa</div><div class="signature-space"></div><b>................................</b></div>
+            <div class="signature-block"><div>Orang Tua</div><div class="signature-space"></div><b>................................</b></div>
+            <div class="signature-block"><div>Wali Kelas</div><div class="signature-space"></div><b>................................</b></div>
           </div>
-          <div class="signature-principal"><div>Mengetahui,<br>Kepala Sekolah</div><div class="signature-space"></div><b>${esc(school.principal_name||"")}</b>${school.principal_nip?`<div>NIP. ${esc(school.principal_nip)}</div>`:""}</div>
+          <div class="signature-five-grid signature-five-bottom">
+            <div class="signature-block"><div>Kesiswaan</div><div class="signature-space"></div><b>${esc(school.kesiswaan_name||"................................")}</b>${school.kesiswaan_nip?`<div>NIP. ${esc(school.kesiswaan_nip)}</div>`:""}</div>
+            <div class="signature-block"><div>Kepala Sekolah</div><div class="signature-space"></div><b>${esc(school.principal_name||"................................")}</b>${school.principal_nip?`<div>NIP. ${esc(school.principal_nip)}</div>`:""}</div>
+          </div>
         </div>
         <footer class="character-print-footer">
           <div><small>Nama</small><strong>${escText(r.student.full_name)}</strong></div>
@@ -3101,7 +3190,7 @@ function printReport(type){
   const signatureLayout=type==="character"?(document.getElementById("raporSignatureLayout")?.value||"below"):"below";
   const pageFormat=paperSize==="F4"?"215.9mm 330.2mm":"A4";
   if(type==="character") content=content.replaceAll('class="signature-layout"',`class="signature-layout ${signatureLayout==="inline"?"signature-inline":"signature-below"}"`);
-  const styles=`@page{size:${pageFormat};margin:${paperMargin}mm ${paperMargin}mm 24mm}*{box-sizing:border-box}html,body{margin:0;padding:0}body{font-family:Inter,Arial,sans-serif;font-size:11px;line-height:1.55;color:#171717}.school-kop{display:flex;align-items:center;justify-content:center;gap:12px;padding:0 0 6px;margin:0 0 8px;border-bottom:3px double #222;text-align:center;min-height:54px}.school-logo{width:48px;height:48px;object-fit:contain;flex:0 0 48px}.school-identity{flex:1}.school-identity h1{font-size:15px;line-height:1.15;margin:0 0 2px;font-weight:800}.school-identity p{font-size:10px;margin:2px 0}.report-title{text-align:center;font-size:15px;letter-spacing:.2px;margin:6px 0 4px}.report-period{text-align:center;font-size:11px;margin:0 0 12px}.report-table{width:100%;border-collapse:collapse;margin:5px 0 0;table-layout:auto}.report-table th,.report-table td{border:1px solid #333;padding:5px 7px;font-size:10px;vertical-align:top;overflow-wrap:anywhere}.report-table thead{display:table-header-group}.report-table th{background:#e9edf2!important;font-weight:700;text-align:center;-webkit-print-color-adjust:exact;print-color-adjust:exact}.report-table tbody tr{break-inside:avoid;page-break-inside:avoid}.report-section{break-after:avoid-page;page-break-after:avoid}.report-table .number,.report-table .center{text-align:center}.empty-cell{text-align:center!important;padding:14px!important;color:#555}.report-legend{font-size:9px;margin-top:8px}.student-info{display:grid;grid-template-columns:1.35fr .7fr 1.35fr .9fr;border:1px solid #777;margin:6px 0}.student-info div{padding:4px 6px;border-right:1px solid #777}.student-info div:last-child{border-right:0}.student-info b{display:block;font-size:10px;color:#444}.student-info span{font-size:11px}.report-summary,.report-note{background:#f5f8ff;border-left:3px solid #2b63c6;padding:5px 8px;margin:6px 0;-webkit-print-color-adjust:exact;print-color-adjust:exact}.report-summary p,.report-note p{margin:3px 0;font-size:11px;line-height:1.5}.report-section{font-size:12px;margin:10px 0 5px;padding:6px 8px;border-left:3px solid #246b78;background:#f1f6f6;border-radius:0 5px 5px 0;line-height:1.3;-webkit-print-color-adjust:exact;print-color-adjust:exact}.report-table.compact th,.report-table.compact td{font-size:10px;text-align:center}.attendance-summary-cards{display:grid!important;grid-template-columns:repeat(6,minmax(0,1fr))!important;gap:5px;margin:5px 0;width:100%}.attendance-summary-card{display:flex!important;flex-direction:column!important;align-items:stretch!important;justify-content:space-between!important;gap:5px;min-width:0;min-height:54px;padding:6px 7px;border:1px solid #dfe5e8!important;border-radius:7px;background:#f7f9fa!important;-webkit-print-color-adjust:exact;print-color-adjust:exact}.attendance-summary-card.att-card-present{background:#e8f8ef!important;border-color:#c9eed9!important;color:#16834f!important}.attendance-summary-card.att-card-sick{background:#eaf3ff!important;border-color:#d3e5ff!important;color:#286bc0!important}.attendance-summary-card.att-card-permit{background:#f0edff!important;border-color:#ded8ff!important;color:#6551c8!important}.attendance-summary-card.att-card-absent{background:#fff0f0!important;border-color:#ffd9dc!important;color:#d14350!important}.attendance-summary-card.att-card-late{background:#fff5df!important;border-color:#f8e4b4!important;color:#ad760b!important}.attendance-summary-card.att-card-percent{background:#e6f6f8!important;border-color:#c9e9ed!important;color:#087d88!important}.attendance-summary-label{display:flex;align-items:center;gap:5px;min-width:0}.attendance-summary-icon{display:grid;place-items:center;width:18px;height:18px;flex:0 0 18px;border-radius:5px;background:#ffffffb8;font-size:9px}.attendance-summary-label small{font-size:7px;font-weight:700;line-height:1.15;white-space:normal}.attendance-summary-value{display:block;width:100%;font-size:14px;line-height:1.1;font-weight:800}.attendance-summary-card.att-card-present .attendance-summary-value{color:#16834f}.attendance-summary-card.att-card-sick .attendance-summary-value{color:#286bc0}.attendance-summary-card.att-card-permit .attendance-summary-value{color:#6551c8}.attendance-summary-card.att-card-absent .attendance-summary-value{color:#d14350}.attendance-summary-card.att-card-late .attendance-summary-value{color:#ad760b}.attendance-summary-card.att-card-percent .attendance-summary-value{color:#087d88}.attendance-summary-footnote{font-size:7px;margin:2px 0 5px}.report-table.compact th:nth-child(-n+2),.report-table.compact td:nth-child(-n+2){text-align:left}.signature-layout{margin-top:5mm;break-inside:avoid;page-break-inside:avoid;text-align:center}.signature-top{display:grid;grid-template-columns:1fr 1fr;gap:24mm}.signature-block,.signature-principal{font-size:10px;line-height:1.45}.signature-place-date{margin-bottom:2px;font-size:10px;font-weight:500;white-space:nowrap}.signature-space{height:10mm}.signature-principal{width:48%;margin:0 auto}.signature-principal .signature-space{height:9mm}.page-break{break-after:page;page-break-after:always}.character-page{min-height:0;position:relative;display:flex;flex-direction:column;break-inside:auto;page-break-inside:auto;padding-bottom:5mm}.character-page .signature-layout{margin-top:5mm;padding-top:0}.character-page .school-kop{margin-bottom:12px}.signature-inline{display:grid;grid-template-columns:1fr 1fr 1fr;gap:8mm;align-items:start}.signature-inline .signature-top{display:contents}.signature-inline .signature-principal{width:auto;margin:0}.signature-inline .signature-space{height:10mm}.signature-below .signature-principal{width:48%;margin:0 auto}.attendance-attention{margin:7px 0 12px;padding:10px 12px;border:1px solid #f2d18b;border-left:4px solid #d99416;border-radius:10px;background:#fff8e9;color:#76500b;font-size:12px;line-height:1.5}.attendance-attention strong{display:block;margin-bottom:3px}.attendance-attention ul{margin:4px 0 0;padding-left:18px}.student-violation-section{margin-top:16px;padding-top:8px;border-top:2px solid #dce5e7}.student-violation-section .section-title{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:6px 8px;border-left:3px solid #246b78;background:#f1f6f6;border-radius:0 5px 5px 0;font-size:10px;font-weight:800}.violation-total-points{margin-left:auto;font-size:11px;color:#b42332;background:#fff0f0;padding:4px 8px;border-radius:7px}.student-violation-list{display:grid;gap:9px}.student-violation-item{border:1px solid #e4e7ee;border-radius:10px;padding:11px 12px;background:#fff}.student-violation-head{display:flex;justify-content:space-between;align-items:flex-start;gap:12px}.student-violation-head strong{display:block;font-size:13px}.student-violation-head small{display:block;color:#737b8c;font-size:10px;margin-top:3px}.violation-points{white-space:nowrap;font-weight:800;color:#b42332;background:#fff0f0;border-radius:8px;padding:5px 8px;font-size:11px}.violation-description{font-size:11px;color:#4b5563;margin:7px 0}.violation-followups{border-top:1px solid #edf0f4;margin-top:8px;padding-top:7px;font-size:11px}.violation-followups ol{margin:5px 0 0;padding-left:20px}.violation-followups li{padding:3px 0 5px}.violation-followups li p{margin:3px 0;color:#4b5563}.violation-followups small{color:#737b8c}.followup-note{font-style:italic}.violation-no-followup,.violation-empty{font-size:11px;color:#737b8c;margin:6px 0;padding:9px;background:#f7f8fa;border-radius:8px}.print-violation-section .student-violation-item{break-inside:avoid;border-radius:0;padding:6px 8px}.print-violation-section .student-violation-head strong{font-size:10px}.print-violation-section .student-violation-head small,.print-violation-section .violation-followups,.print-violation-section .violation-description{font-size:9px}.print-violation-section .violation-total-points{font-size:9px}
+  const styles=`@page{size:${pageFormat};margin:${paperMargin}mm ${paperMargin}mm 24mm}*{box-sizing:border-box}html,body{margin:0;padding:0}body{font-family:Inter,Arial,sans-serif;font-size:11px;line-height:1.55;color:#171717}.school-kop{display:flex;align-items:center;justify-content:center;gap:12px;padding:0 0 6px;margin:0 0 8px;border-bottom:3px double #222;text-align:center;min-height:54px}.school-logo{width:48px;height:48px;object-fit:contain;flex:0 0 48px}.school-identity{flex:1}.school-identity h1{font-size:15px;line-height:1.15;margin:0 0 2px;font-weight:800}.school-identity p{font-size:10px;margin:2px 0}.report-title{text-align:center;font-size:15px;letter-spacing:.2px;margin:6px 0 4px}.report-period{text-align:center;font-size:11px;margin:0 0 12px}.report-table{width:100%;border-collapse:collapse;margin:5px 0 0;table-layout:auto}.report-table th,.report-table td{border:1px solid #333;padding:5px 7px;font-size:10px;vertical-align:top;overflow-wrap:anywhere}.report-table thead{display:table-header-group}.report-table th{background:#e9edf2!important;font-weight:700;text-align:center;-webkit-print-color-adjust:exact;print-color-adjust:exact}.report-table tbody tr{break-inside:avoid;page-break-inside:avoid}.report-section{break-after:avoid-page;page-break-after:avoid}.report-table .number,.report-table .center{text-align:center}.empty-cell{text-align:center!important;padding:14px!important;color:#555}.report-legend{font-size:9px;margin-top:8px}.student-info{display:grid;grid-template-columns:1fr;gap:0;margin:8px 0 10px;padding:6px 11px;background:#f7f9fb;border:1px solid #dce3e8;border-left:3px solid #246b78;border-radius:5px}.student-info div{display:grid;grid-template-columns:145px minmax(0,1fr);align-items:baseline;gap:8px;padding:3px 2px;border-bottom:1px solid #e6ebef}.student-info div:last-child{border-bottom:0}.student-info b{font-size:10px;font-weight:700;color:#475467}.student-info span{font-size:11px;font-weight:600;color:#171717}.report-summary,.report-note{background:#f5f8ff;border-left:3px solid #2b63c6;padding:5px 8px;margin:6px 0;-webkit-print-color-adjust:exact;print-color-adjust:exact}.report-summary p,.report-note p{margin:3px 0;font-size:11px;line-height:1.5}.report-section{font-size:12px;margin:10px 0 5px;padding:6px 8px;border-left:3px solid #246b78;background:#f1f6f6;border-radius:0 5px 5px 0;line-height:1.3;-webkit-print-color-adjust:exact;print-color-adjust:exact}.report-table.compact th,.report-table.compact td{font-size:10px;text-align:center}.attendance-summary-cards{display:grid!important;grid-template-columns:repeat(6,minmax(0,1fr))!important;gap:5px;margin:5px 0;width:100%}.attendance-summary-card{display:flex!important;flex-direction:column!important;align-items:stretch!important;justify-content:space-between!important;gap:5px;min-width:0;min-height:54px;padding:6px 7px;border:1px solid #dfe5e8!important;border-radius:7px;background:#f7f9fa!important;-webkit-print-color-adjust:exact;print-color-adjust:exact}.attendance-summary-card.att-card-present{background:#e8f8ef!important;border-color:#c9eed9!important;color:#16834f!important}.attendance-summary-card.att-card-sick{background:#eaf3ff!important;border-color:#d3e5ff!important;color:#286bc0!important}.attendance-summary-card.att-card-permit{background:#f0edff!important;border-color:#ded8ff!important;color:#6551c8!important}.attendance-summary-card.att-card-absent{background:#fff0f0!important;border-color:#ffd9dc!important;color:#d14350!important}.attendance-summary-card.att-card-late{background:#fff5df!important;border-color:#f8e4b4!important;color:#ad760b!important}.attendance-summary-card.att-card-percent{background:#e6f6f8!important;border-color:#c9e9ed!important;color:#087d88!important}.attendance-summary-label{display:flex;align-items:center;gap:5px;min-width:0}.attendance-summary-icon{display:grid;place-items:center;width:18px;height:18px;flex:0 0 18px;border-radius:5px;background:#ffffffb8;font-size:9px}.attendance-summary-label small{font-size:7px;font-weight:700;line-height:1.15;white-space:normal}.attendance-summary-value{display:block;width:100%;font-size:14px;line-height:1.1;font-weight:800}.attendance-summary-card.att-card-present .attendance-summary-value{color:#16834f}.attendance-summary-card.att-card-sick .attendance-summary-value{color:#286bc0}.attendance-summary-card.att-card-permit .attendance-summary-value{color:#6551c8}.attendance-summary-card.att-card-absent .attendance-summary-value{color:#d14350}.attendance-summary-card.att-card-late .attendance-summary-value{color:#ad760b}.attendance-summary-card.att-card-percent .attendance-summary-value{color:#087d88}.attendance-summary-footnote{font-size:7px;margin:2px 0 5px}.report-table.compact th:nth-child(-n+2),.report-table.compact td:nth-child(-n+2){text-align:left}.signature-layout{margin-top:5mm;break-inside:avoid;page-break-inside:avoid;text-align:center}.signature-top{display:grid;grid-template-columns:1fr 1fr;gap:24mm}.signature-five{margin-top:8mm}.signature-five .signature-place-date{text-align:right;margin-bottom:5mm}.signature-five-grid{display:grid;gap:5mm;align-items:start}.signature-five-top{grid-template-columns:repeat(3,minmax(0,1fr));margin-bottom:7mm}.signature-five-bottom{grid-template-columns:repeat(2,minmax(0,1fr));width:68%;margin:0 auto}.signature-five-grid .signature-block{font-size:9px;overflow-wrap:anywhere}.signature-five-grid .signature-space{height:13mm}.signature-block,.signature-principal{font-size:10px;line-height:1.45}.signature-place-date{margin-bottom:2px;font-size:10px;font-weight:500;white-space:nowrap}.signature-space{height:10mm}.signature-principal{width:48%;margin:0 auto}.signature-principal .signature-space{height:9mm}.page-break{break-after:page;page-break-after:always}.character-page{min-height:0;position:relative;display:flex;flex-direction:column;break-inside:auto;page-break-inside:auto;padding-bottom:5mm}.character-page .signature-layout{margin-top:5mm;padding-top:0}.character-page .school-kop{margin-bottom:12px}.signature-inline{display:grid;grid-template-columns:1fr 1fr 1fr;gap:8mm;align-items:start}.signature-inline .signature-top{display:contents}.signature-inline .signature-principal{width:auto;margin:0}.signature-inline .signature-space{height:10mm}.signature-below .signature-principal{width:48%;margin:0 auto}.attendance-attention{margin:7px 0 12px;padding:10px 12px;border:1px solid #f2d18b;border-left:4px solid #d99416;border-radius:10px;background:#fff8e9;color:#76500b;font-size:12px;line-height:1.5}.attendance-attention strong{display:block;margin-bottom:3px}.attendance-attention ul{margin:4px 0 0;padding-left:18px}.student-violation-section{margin-top:16px;padding-top:8px;border-top:2px solid #dce5e7}.student-violation-section .section-title{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:6px 8px;border-left:3px solid #246b78;background:#f1f6f6;border-radius:0 5px 5px 0;font-size:10px;font-weight:800}.violation-total-points{margin-left:auto;font-size:11px;color:#b42332;background:#fff0f0;padding:4px 8px;border-radius:7px}.student-violation-list{display:grid;gap:9px}.student-violation-item{border:1px solid #e4e7ee;border-radius:10px;padding:11px 12px;background:#fff}.student-violation-head{display:flex;justify-content:space-between;align-items:flex-start;gap:12px}.student-violation-head strong{display:block;font-size:13px}.student-violation-head small{display:block;color:#737b8c;font-size:10px;margin-top:3px}.violation-points{white-space:nowrap;font-weight:800;color:#b42332;background:#fff0f0;border-radius:8px;padding:5px 8px;font-size:11px}.violation-description{font-size:11px;color:#4b5563;margin:7px 0}.violation-followups{border-top:1px solid #edf0f4;margin-top:8px;padding-top:7px;font-size:11px}.violation-followups ol{margin:5px 0 0;padding-left:20px}.violation-followups li{padding:3px 0 5px}.violation-followups li p{margin:3px 0;color:#4b5563}.violation-followups small{color:#737b8c}.followup-note{font-style:italic}.violation-no-followup,.violation-empty{font-size:11px;color:#737b8c;margin:6px 0;padding:9px;background:#f7f8fa;border-radius:8px}.print-violation-section .student-violation-item{break-inside:avoid;border-radius:0;padding:6px 8px}.print-violation-section .student-violation-head strong{font-size:10px}.print-violation-section .student-violation-head small,.print-violation-section .violation-followups,.print-violation-section .violation-description{font-size:9px}.print-violation-section .violation-total-points{font-size:9px}
 
 .character-dimension-descriptions{margin-top:8px}.character-dimension-descriptions h4{font-size:11px;margin:8px 0 5px;color:#193b68}.character-method-note{font-size:9px;color:#667085;margin:4px 0 8px}.discipline-summary{padding:8px 10px;margin:6px 0;background:#fff7e8;border:1px solid #f1d49a;border-radius:8px;font-size:11px;line-height:1.45}.character-dimension-descriptions .report-table td:last-child{line-height:1.45}
 .character-print-footer{position:fixed;left:0;right:0;bottom:0;display:grid;grid-template-columns:2.2fr 1fr 1fr 1.2fr 1fr;gap:8px;align-items:end;padding:5px 0 2px;border-top:1px solid #9aa3ad;background:#fff;font-family:Inter,Arial,sans-serif;color:#263238;z-index:20;-webkit-print-color-adjust:exact;print-color-adjust:exact}.character-print-footer>div{min-width:0;display:flex;flex-direction:column;gap:2px}.character-print-footer small{font-size:8px;line-height:1.1;color:#667085;text-transform:uppercase;letter-spacing:.04em}.character-print-footer strong{font-size:9px;line-height:1.2;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.character-print-footer .character-page-number{text-align:right}.character-print-footer .page-counter:after{content:counter(page)}.character-page .signature-layout{break-inside:avoid;page-break-inside:avoid}@media print{body{-webkit-print-color-adjust:exact;print-color-adjust:exact}.report-table tr,.student-info,.report-summary,.report-note{break-inside:avoid;page-break-inside:avoid}.character-page{break-inside:auto;page-break-inside:auto}.character-print-footer{position:fixed;bottom:0;left:0;right:0}.signature-layout{break-inside:avoid;page-break-inside:avoid}}`;
@@ -3155,7 +3244,11 @@ function applySidebarPreference(){
 
 /* ---------------- Init ---------------- */
 supabaseClient.auth.onAuthStateChange((event,session)=>{
-  if(event==="SIGNED_OUT"){state.user=null;state.profile=null;showLogin();}
+  if(event==="SIGNED_OUT"){
+    const previousUserId=state.user?.id;
+    clearSimuridUserCache(previousUserId);
+    state.user=null;state.profile=null;state.students=[];state.classes=[];state.programs=[];state.dimensions=[];state.programDpl=[];state.attendance=[];state.violations=[];state.violationTypes=[];state.followUps=[];state.characterNotes=[];state.calendar=[];attendanceCacheRange={from:null,to:null};showLogin();
+  }
 });
 boot();
 </script>
