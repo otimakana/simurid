@@ -999,7 +999,7 @@ function dayName(weekday){
   return ["","Senin","Selasa","Rabu","Kamis","Jumat","Sabtu","Minggu"][Number(weekday)] || "-";
 }
 function statusBadge(s){
-  const m={Selesai:"badge-green",Dipantau:"badge-orange",Aktif:"badge-green",HADIR:"badge-green",TERLAMBAT:"badge-orange",SAKIT:"badge-blue",IZIN:"badge-purple",ALFA:"badge-red"};
+  const m={Selesai:"badge-green",Dipantau:"badge-orange",BELUM_DITINDAKLANJUTI:"badge-gray",Aktif:"badge-green",HADIR:"badge-green",TERLAMBAT:"badge-orange",SAKIT:"badge-orange",IZIN:"badge-blue",ALFA:"badge-red"};
   return `<span class="badge ${m[s]||"badge-gray"}">${esc(s)}</span>`;
 }
 function toast(msg){
@@ -1061,7 +1061,7 @@ function programOptions(value=""){
   return selectOptions(state.programs,value,"Semua Pembiasaan");
 }
 function statusOptions(value=""){
-  return `<option value="">Semua Status</option>${["Selesai","Dipantau"].map(x=>`<option ${x===value?"selected":""}>${x}</option>`).join("")}`;
+  return `<option value="">Semua Status</option>${["BELUM_DITINDAKLANJUTI","Dipantau","Selesai"].map(x=>`<option value="${x}" ${x===value?"selected":""}>${x==="BELUM_DITINDAKLANJUTI"?"Belum Ditindaklanjuti":x}</option>`).join("")}`;
 }
 
 /* =========================================================
@@ -2567,7 +2567,7 @@ function openViolation(){
       if(!document.getElementById("vClass").value)throw new Error("Pilih kelas terlebih dahulu.");
       if(!studentId)throw new Error("Pilih nama siswa terlebih dahulu.");
       if(!type)throw new Error("Pilih jenis pelanggaran.");
-      const payload={violation_date:document.getElementById("vDate").value,student_id:studentId,violation_type_id:type.id,points:type.points,description:null,status:"Selesai",recorded_by:state.user.id};
+      const payload={violation_date:document.getElementById("vDate").value,student_id:studentId,violation_type_id:type.id,points:type.points,description:null,recorded_by:state.user.id};
       const {error}=await supabaseClient.from("student_violations").insert(payload);if(error)throw error;
       await loadAll(true);updateIdentity();render();toast("Pelanggaran tersimpan.");
     },"Simpan"
@@ -3612,7 +3612,7 @@ views.rapor=()=>{
     </select></div>
     ${state.raporPrintMode==="student"?`<div class="field"><label>Nama Siswa</label><select class="select" ${!state.raporClassId?"disabled":""} onchange="state.raporPrintStudent=this.value;state.selectedRaporStudent=this.value;render()">${state.raporClassId?raporPrintStudentOptions(state.raporPrintStudent,state.raporClassId):`<option value="">Pilih kelas terlebih dahulu</option>`}</select></div>`:""}
     <div class="print-options no-print" style="display:flex;gap:8px;align-items:end;flex-wrap:wrap;margin-left:auto">
-      <div class="field"><label>Nama Wali Kelas</label><input class="input" id="raporHomeroomName" type="text" value="${esc(state.raporHomeroomName||"")}" placeholder="Masukkan nama wali kelas" onchange="state.raporHomeroomName=this.value.trim()"></div>
+      
       <div class="field"><label>Tempat Cetak</label><input class="input" id="raporPrintPlace" type="text" value="${esc(state.raporPrintPlace||"Tangerang")}" placeholder="Contoh: Tangerang" onchange="state.raporPrintPlace=this.value.trim()"></div>
       <div class="field"><label>Tanggal Cetak</label><input class="input" id="raporPrintDate" type="date" value="${esc(state.raporPrintDate||todayISO())}" onchange="state.raporPrintDate=this.value"></div>
       <div class="field"><label>Ukuran kertas</label><select class="select" id="raporPaperSize"><option value="A4">A4</option><option value="F4">F4 / Folio</option></select></div>
@@ -3667,7 +3667,7 @@ async function printReport(type){
     const chosenHomeroomName=document.getElementById("raporHomeroomName")?.value;
     const chosenPrintDate=document.getElementById("raporPrintDate")?.value;
     const chosenPrintPlace=document.getElementById("raporPrintPlace")?.value;
-    if(chosenHomeroomName!==undefined)state.raporHomeroomName=chosenHomeroomName.trim();
+   
     if(chosenPrintDate)state.raporPrintDate=chosenPrintDate;
     if(chosenPrintPlace!==undefined)state.raporPrintPlace=chosenPrintPlace.trim();
   }
@@ -3718,9 +3718,10 @@ async function printReport(type){
             </div>
             <div class="signature-block character-homeroom-sign">
               <div>${esc(state.raporPrintPlace||"Tangerang")}, ${esc(new Date(`${state.raporPrintDate||todayISO()}T00:00:00`).toLocaleDateString("id-ID",{day:"numeric",month:"long",year:"numeric"}))}</div>
-              <div>Wali Kelas</div>
+              <div>Kesiswaan</div>
               <div class="signature-space"></div>
-              <b>${esc(state.raporHomeroomName||"................................")}</b>
+              <b>${esc(school.kesiswaan_name||"................................")}</b>
+              ${school.kesiswaan_nip?`<div>NIP/NIK. ${esc(school.kesiswaan_nip)}</div>`:""}
             </div>
           </div>
           <div class="signature-block character-principal-sign">
@@ -3802,6 +3803,16 @@ async function printReport(type){
 .character-print-footer{position:fixed;left:0;right:0;bottom:0;display:grid;grid-template-columns:2.2fr 1fr 1fr 1.2fr 1fr;gap:8px;align-items:end;padding:5px 0 2px;border-top:1px solid #9aa3ad;background:#fff;font-family:Inter,Arial,sans-serif;color:#263238;z-index:20;-webkit-print-color-adjust:exact;print-color-adjust:exact}.character-print-footer>div{min-width:0;display:flex;flex-direction:column;gap:2px}.character-print-footer small{font-size:8px;line-height:1.1;color:#667085;text-transform:uppercase;letter-spacing:.04em}.character-print-footer strong{font-size:9px;line-height:1.2;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.character-print-footer .character-page-number{text-align:right}.character-print-footer .page-counter:after{content:counter(page)}.character-page .signature-layout{break-inside:avoid;page-break-inside:avoid}@media print{body{-webkit-print-color-adjust:exact;print-color-adjust:exact}.report-table tr,.student-info,.report-summary,.report-note{break-inside:avoid;page-break-inside:avoid}.character-page{break-inside:auto;page-break-inside:auto}.character-print-footer{position:fixed;bottom:0;left:0;right:0}.signature-layout{break-inside:avoid;page-break-inside:avoid}}
 
 /* Rapor Karakter — print layout minimal, Inter only. */
+
+/* Kop gambar bersih: tanpa garis tepi bawaan CSS atau bingkai elemen cetak. */
+.character-page .character-full-kop,
+.character-page .character-full-kop img{
+  border:0!important;outline:0!important;box-shadow:none!important;
+  background:transparent!important;
+}
+.character-page .character-full-kop{overflow:visible!important}
+.character-page .character-full-kop img{width:100%!important;max-width:100%!important}
+
 .character-page{font-family:Inter,Arial,sans-serif!important;font-size:9.2pt!important;line-height:1.32!important;color:#243247}
 .character-page .character-print-page-one,.character-page .character-print-page-two{
  position:relative!important;display:block!important;height:auto!important;min-height:0!important;max-height:none!important;
